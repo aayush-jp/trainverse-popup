@@ -1,0 +1,8 @@
+{
+  "functions": {
+    "api/recent-orders.js": {
+      "memory": 128,
+      "maxDuration": 10
+    }
+  }
+}
