@@ -1,63 +1,129 @@
-// Trainverse — Recent Orders Proxy
-// Deployed on Vercel (free). Fetches last 10 orders from Shopify Admin API
-// and returns only: first name, city, product title, time ago.
-// Your secret API token never leaves this server-side function.
+// Trainverse — Recent Orders Proxy (Client Credentials Grant)
+// Uses Shopify's newer Dev Dashboard auth: Client ID + Secret → short-lived token
+// Token is cached in memory and auto-refreshed before expiry (24hr lifetime)
+// Queries orders via GraphQL Admin API — never exposes credentials to the frontend
+
+let cachedToken = null;
+let tokenExpiresAt = 0;
+
+async function getAccessToken() {
+  // Return cached token if still valid (with 60s buffer)
+  if (cachedToken && Date.now() < tokenExpiresAt - 60_000) return cachedToken;
+
+  const shop         = process.env.SHOPIFY_SHOP;         // e.g. trainverse (no .myshopify.com)
+  const clientId     = process.env.SHOPIFY_CLIENT_ID;
+  const clientSecret = process.env.SHOPIFY_CLIENT_SECRET;
+
+  const response = await fetch(
+    `https://${shop}.myshopify.com/admin/oauth/access_token`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type:    'client_credentials',
+        client_id:     clientId,
+        client_secret: clientSecret,
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(`Shopify token request failed: ${response.status}`);
+  }
+
+  const { access_token, expires_in } = await response.json();
+  cachedToken    = access_token;
+  tokenExpiresAt = Date.now() + expires_in * 1000; // expires_in is always 86399 (24hrs)
+
+  return cachedToken;
+}
+
+// GraphQL query — fetches last 10 paid orders with name + city + first product
+const ORDERS_QUERY = `
+  {
+    orders(first: 10, sortKey: CREATED_AT, reverse: true, query: "financial_status:paid") {
+      edges {
+        node {
+          createdAt
+          lineItems(first: 1) {
+            edges {
+              node { title }
+            }
+          }
+          shippingAddress { firstName city }
+          billingAddress  { firstName city }
+        }
+      }
+    }
+  }
+`;
+
+function timeAgo(dateStr) {
+  const mins = Math.floor((Date.now() - new Date(dateStr).getTime()) / 60_000);
+  if (mins < 1)         return 'just now';
+  if (mins < 60)        return `${mins} min ago`;
+  if (mins < 1440)      return `${Math.floor(mins / 60)} hr ago`;
+  return                       `${Math.floor(mins / 1440)}d ago`;
+}
 
 export default async function handler(req, res) {
-  // Allow requests from your Shopify storefront
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Cache-Control', 's-maxage=60, stale-while-revalidate'); // cache 60s
+  res.setHeader('Cache-Control', 's-maxage=60, stale-while-revalidate');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
 
-  const shop  = process.env.SHOPIFY_STORE_URL;   // e.g. trainverse.myshopify.com
-  const token = process.env.SHOPIFY_ADMIN_TOKEN;  // Admin API access token
+  const shop = process.env.SHOPIFY_SHOP;
 
-  if (!shop || !token) {
+  if (!shop || !process.env.SHOPIFY_CLIENT_ID || !process.env.SHOPIFY_CLIENT_SECRET) {
     return res.status(500).json({ error: 'Missing environment variables.' });
   }
 
   try {
-    const response = await fetch(
-      `https://${shop}/admin/api/2024-01/orders.json` +
-      `?status=any&limit=10&fields=created_at,line_items,shipping_address,billing_address`,
+    const token = await getAccessToken();
+
+    const gqlResponse = await fetch(
+      `https://${shop}.myshopify.com/admin/api/2025-01/graphql.json`,
       {
+        method: 'POST',
         headers: {
-          'X-Shopify-Access-Token': token,
-          'Content-Type': 'application/json',
+          'Content-Type':             'application/json',
+          'X-Shopify-Access-Token':   token,
         },
+        body: JSON.stringify({ query: ORDERS_QUERY }),
       }
     );
 
-    if (!response.ok) {
-      return res.status(response.status).json({ error: 'Shopify API error.' });
+    if (!gqlResponse.ok) {
+      return res.status(gqlResponse.status).json({ error: 'Shopify GraphQL error.' });
     }
 
-    const data   = await response.json();
-    const orders = data.orders || [];
+    const { data, errors } = await gqlResponse.json();
 
-    const formatted = orders.map(order => {
-      const addr      = order.shipping_address || order.billing_address || {};
-      const firstName = (addr.first_name || 'Someone').trim();
-      const city      = (addr.city || 'India').trim();
-      const product   = order.line_items?.[0]?.title || 'a Trainverse eBook';
+    if (errors?.length) {
+      return res.status(500).json({ error: errors[0].message });
+    }
 
-      // Human-readable time
-      const mins = Math.floor((Date.now() - new Date(order.created_at).getTime()) / 60000);
-      let time;
-      if (mins < 1)         time = 'just now';
-      else if (mins < 60)   time = `${mins} min ago`;
-      else if (mins < 1440) time = `${Math.floor(mins / 60)} hr ago`;
-      else                  time = `${Math.floor(mins / 1440)}d ago`;
+    const orders = data?.orders?.edges || [];
 
-      return { name: firstName, city, product, time };
+    const formatted = orders.map(({ node: order }) => {
+      const addr      = order.shippingAddress || order.billingAddress || {};
+      const firstName = (addr.firstName || 'Someone').trim();
+      const city      = (addr.city      || 'India').trim();
+      const product   = order.lineItems?.edges?.[0]?.node?.title || 'a Trainverse eBook';
+
+      return {
+        name:    firstName,
+        city,
+        product,
+        time:    timeAgo(order.createdAt),
+      };
     });
 
     return res.status(200).json({ orders: formatted });
 
   } catch (err) {
-    console.error('Trainverse popup error:', err);
+    console.error('Trainverse popup error:', err.message);
     return res.status(500).json({ error: 'Internal server error.' });
   }
 }
